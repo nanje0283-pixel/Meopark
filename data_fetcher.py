@@ -806,66 +806,169 @@ def fetch_news_headlines(stock_name: str, limit: int = 8) -> List[Dict[str, str]
     return items
 
 
+# ---------------------------------------------------------------------------
+# 네이버 금융 연간 재무 (OpenDART 키가 없거나 실패할 때의 폴백)
+# ---------------------------------------------------------------------------
+
+NAVER_FINANCE_ANNUAL_URL = "https://m.stock.naver.com/api/stock/{code}/finance/annual"
+
+# 네이버 재무제표 행 제목 별칭(회사에 따라 표기가 다름)
+_NAVER_FIN_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "매출액": ("매출액", "수익(매출액)", "영업수익", "매출"),
+    "영업이익": ("영업이익",),
+    "당기순이익": ("당기순이익", "당기순손익"),
+    "영업이익률": ("영업이익률",),
+    "부채비율": ("부채비율",),
+}
+
+
+def _naver_annual_financials(code: str) -> Dict[str, Any]:
+    """
+    네이버 금융 연간 재무제표(finance/annual)에서 최신 '확정' 연간 실적을 가져와
+    ai_analyzer 가 기대하는 단위(원, KRW)와 키로 변환합니다.
+
+    응답 구조: financeInfo.trTitleList(기간 목록) + financeInfo.rowList(항목별 값)
+    금액 값은 '억원' 단위 문자열("3,336,059" = 3조 3,360억원)이므로 1e8 을 곱해 원 단위로 맞춥니다.
+    예상치(isConsensus == "Y")는 쓰지 않고, 확정 실적 중 매출액이 있는 최신 기간을 씁니다.
+    """
+    try:
+        data = _naver_json(NAVER_FINANCE_ANNUAL_URL.format(code=code), timeout=10.0, retries=2)
+    except Exception:
+        return {}
+
+    info = (data or {}).get("financeInfo") or {}
+    periods = info.get("trTitleList") or []
+    rows: Dict[str, Dict[str, Any]] = {}
+    for row in info.get("rowList") or []:
+        title = str(row.get("title") or "").strip()
+        cols = row.get("columns") or {}
+        rows[title] = {str(k): (v or {}).get("value") for k, v in cols.items()}
+
+    def cell(name: str, key: str) -> Optional[float]:
+        for alias in _NAVER_FIN_ALIASES.get(name, (name,)):
+            if alias in rows:
+                val = _num(rows[alias].get(key))
+                if val is not None:
+                    return val
+        return None
+
+    # 확정 실적(예상치 제외) 기간만 모아 최신순으로, 매출액이 있는 첫 기간을 선택
+    actual: List[Tuple[str, str]] = [
+        (str(p.get("key") or ""), str(p.get("title") or p.get("key") or ""))
+        for p in periods
+        if str(p.get("isConsensus") or "N").upper() != "Y" and str(p.get("key") or "")
+    ]
+    actual.sort(key=lambda x: x[0])
+
+    picked: Optional[Tuple[str, str]] = None
+    for key, title in reversed(actual):
+        if cell("매출액", key) is not None:
+            picked = (key, title)
+            break
+    if not picked:
+        return {}
+
+    key, title = picked
+    rev_eok = cell("매출액", key)
+    op_eok = cell("영업이익", key)
+    net_eok = cell("당기순이익", key)
+
+    financials: Dict[str, Any] = {"source": "네이버 금융 연간 재무제표"}
+    if rev_eok is not None:
+        financials["매출액"] = int(round(rev_eok * 1e8))
+    if op_eok is not None:
+        financials["영업이익"] = int(round(op_eok * 1e8))
+    if net_eok is not None:
+        financials["당기순이익"] = int(round(net_eok * 1e8))
+
+    period = title.strip().rstrip(".").strip() or key
+    financials["period"] = f"{period} (연결)"
+
+    op_margin = cell("영업이익률", key)
+    if op_margin is None and op_eok is not None and rev_eok:
+        op_margin = op_eok / rev_eok * 100.0
+    if op_margin is not None:
+        financials["op_margin"] = round(float(op_margin), 2)
+
+    debt_ratio = cell("부채비율", key)
+    if debt_ratio is not None:
+        financials["debt_ratio"] = round(float(debt_ratio), 2)
+
+    return financials
+
+
 def fetch_dart_info(
     code: str, dart_api_key: str
 ) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
-    """OpenDART API 키가 있을 때 최근 3개월 공시와 최근 분기 재무 요약을 조회합니다."""
+    """
+    최근 3개월 공시와 재무 요약을 조회합니다.
+
+    재무(financials)는 OpenDART API 키가 있으면 OpenDART 를 우선 사용하고,
+    키가 없거나 OpenDART 조회가 실패하면 네이버 금융 연간 실적(finance/annual)으로 채웁니다.
+    """
     disclosures: List[Dict[str, str]] = []
     financials: Dict[str, Any] = {}
-    if not dart_api_key or OpenDartReader is None:
-        return disclosures, financials
 
-    try:
-        dart = OpenDartReader(dart_api_key.strip())
-        end = dt.date.today()
-        start = end - dt.timedelta(days=95)
+    if dart_api_key and OpenDartReader is not None:
+        try:
+            dart = OpenDartReader(dart_api_key.strip())
+            end = dt.date.today()
+            start = end - dt.timedelta(days=95)
 
-        disc_df = dart.list(code, start=start.strftime("%Y-%m-%d"), end=end.strftime("%Y-%m-%d"))
-        if disc_df is not None and not disc_df.empty:
-            for _, row in disc_df.head(10).iterrows():
-                disclosures.append(
-                    {
-                        "date": str(row.get("rcept_dt", "")),
-                        "title": str(row.get("report_nm", "")),
-                        "filer": str(row.get("flr_nm", "")),
-                    }
-                )
+            disc_df = dart.list(code, start=start.strftime("%Y-%m-%d"), end=end.strftime("%Y-%m-%d"))
+            if disc_df is not None and not disc_df.empty:
+                for _, row in disc_df.head(10).iterrows():
+                    disclosures.append(
+                        {
+                            "date": str(row.get("rcept_dt", "")),
+                            "title": str(row.get("report_nm", "")),
+                            "filer": str(row.get("flr_nm", "")),
+                        }
+                    )
 
-        # 최근 사업/분기 재무제표 조회 (최신 연도 -> 전년도 순 시도)
-        for year in (end.year, end.year - 1):
-            for reprt_code, label in (
-                ("11014", "3분기"),
-                ("11012", "반기"),
-                ("11013", "1분기"),
-                ("11011", "사업보고서"),
-            ):
-                try:
-                    fin_df = dart.finstate(code, year, reprt_code=reprt_code)
-                    if fin_df is not None and not fin_df.empty:
-                        sub = fin_df[fin_df["fs_div"] == "CFS"]
-                        if sub.empty:
-                            sub = fin_df
-                        for acc in ("매출액", "영업이익", "당기순이익", "부채총계", "자본총계"):
-                            m = sub[sub["account_nm"].str.contains(acc, na=False)]
-                            if not m.empty:
-                                raw_val = str(m.iloc[0].get("thstrm_amount", "")).replace(",", "")
-                                if raw_val and raw_val.lstrip("-").isdigit():
-                                    financials[acc] = int(raw_val)
-                        if "매출액" in financials:
-                            financials["period"] = f"{year}년 {label}"
-                            if financials.get("자본총계"):
-                                financials["debt_ratio"] = round(
-                                    financials.get("부채총계", 0) / financials["자본총계"] * 100.0, 2
-                                )
-                            if financials.get("매출액"):
-                                financials["op_margin"] = round(
-                                    financials.get("영업이익", 0) / financials["매출액"] * 100.0, 2
-                                )
-                            return disclosures, financials
-                except Exception:
-                    continue
-    except Exception:
-        pass
+            # 최근 사업/분기 재무제표 조회 (최신 연도 -> 전년도 순 시도)
+            for year in (end.year, end.year - 1):
+                for reprt_code, label in (
+                    ("11014", "3분기"),
+                    ("11012", "반기"),
+                    ("11013", "1분기"),
+                    ("11011", "사업보고서"),
+                ):
+                    try:
+                        fin_df = dart.finstate(code, year, reprt_code=reprt_code)
+                        if fin_df is not None and not fin_df.empty:
+                            sub = fin_df[fin_df["fs_div"] == "CFS"]
+                            if sub.empty:
+                                sub = fin_df
+                            for acc in ("매출액", "영업이익", "당기순이익", "부채총계", "자본총계"):
+                                m = sub[sub["account_nm"].str.contains(acc, na=False)]
+                                if not m.empty:
+                                    raw_val = str(m.iloc[0].get("thstrm_amount", "")).replace(",", "")
+                                    if raw_val and raw_val.lstrip("-").isdigit():
+                                        financials[acc] = int(raw_val)
+                            if "매출액" in financials:
+                                financials["period"] = f"{year}년 {label}"
+                                financials["source"] = "OpenDART"
+                                if financials.get("자본총계"):
+                                    financials["debt_ratio"] = round(
+                                        financials.get("부채총계", 0) / financials["자본총계"] * 100.0, 2
+                                    )
+                                if financials.get("매출액"):
+                                    financials["op_margin"] = round(
+                                        financials.get("영업이익", 0) / financials["매출액"] * 100.0, 2
+                                    )
+                                break
+                    except Exception:
+                        continue
+                if financials.get("매출액"):
+                    break
+        except Exception:
+            pass
+
+    # OpenDART 키가 없거나 실적을 못 받았으면 네이버 금융 연간 실적으로 폴백
+    if not financials.get("매출액"):
+        financials = _naver_annual_financials(code) or financials
+
     return disclosures, financials
 
 
