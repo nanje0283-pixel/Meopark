@@ -1,0 +1,14 @@
+# 캐시 / 파이썬 부산물
+.cache_scanner/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 비밀값
+.env
+.streamlit/secrets.toml
+
+# OS
+.DS_Store
+Thumbs.db

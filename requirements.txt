@@ -1,0 +1,12 @@
+streamlit>=1.38.0
+pykrx>=1.0.45
+pandas>=2.0.0
+numpy>=1.24.0
+plotly>=5.22.0
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+python-dotenv>=1.0.0
+OpenDartReader>=0.2.3
+google-genai>=0.8.0
+openai>=1.50.0
+anthropic>=0.34.0
